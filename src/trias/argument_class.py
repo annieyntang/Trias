@@ -6,9 +6,15 @@ class DatasetArguments:
     """
     Arguments used to specifiy dataset features.
     """
-
     dataset_name: str = field(metadata={"help": "Name or path of the input dataset."})
     train_len: int = field(metadata={"help": "Length of the training dataset, required for learning rate scheduler."})
+    # added: for multiple train files
+    train_files: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Optional comma-separated train files. If set, overrides dataset_name"
+        }
+    )
     max_seq_len: Optional[int] = field(
         default=None,
         metadata={"help": "Maximal length of the input sequences."}
