@@ -13,6 +13,8 @@ class CustomTrainer(Seq2SeqTrainer):
     def __init__(self, train_len, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.train_len = train_len
+        self._grad_norm_sum = 0.0
+        self._grad_norm_count = 0
 
     def create_optimizer_and_scheduler(self, num_training_steps: int):
         self.optimizer = torch.optim.AdamW(
@@ -29,6 +31,96 @@ class CustomTrainer(Seq2SeqTrainer):
             # num_training_steps=num_training_steps,
         )
     
+    def _compute_grad_norm(self):
+        norms = [
+            p.grad.detach().float().norm(2)
+            for p in self.model.parameters()
+            if p.grad is not None
+        ]
+        if not norms:
+            return None
+        return torch.stack(norms).norm(2)
+
+    def training_step(self, model, inputs):
+        loss = super().training_step(model, inputs)
+
+        grad_norm = self._compute_grad_norm()
+        if grad_norm is not None:
+            grad_norm = grad_norm.detach()
+            scaler = getattr(self.accelerator, "scaler", None)
+            if scaler is not None:
+                grad_norm = grad_norm / scaler.get_scale()
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(grad_norm, op=torch.distributed.ReduceOp.MAX)
+
+            self._grad_norm_sum += grad_norm.float().item()
+            self._grad_norm_count += 1
+
+        return loss
+
+    def log(self, logs):
+        if "loss" in logs and self._grad_norm_count > 0:
+            logs["grad_norm"] = self._grad_norm_sum / self._grad_norm_count
+            self._grad_norm_sum = 0.0
+            self._grad_norm_count = 0
+        super().log(logs)
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        debug_indices = inputs.pop("debug_indices", None)
+        attention_mask = inputs.get("attention_mask")
+        labels = inputs.get("labels")
+
+        outputs = model(**inputs)
+        loss = outputs.loss
+        loss_is_finite = torch.isfinite(loss.detach())
+
+        global_loss_is_finite = loss_is_finite.to(dtype=torch.int, device=loss.device)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(global_loss_is_finite, op=torch.distributed.ReduceOp.MIN)
+
+        local_nonfinite = not bool(loss_is_finite.item())
+        global_nonfinite = not bool(global_loss_is_finite.item())
+
+        threshold = os.environ.get("TRIAS_LOSS_DEBUG_THRESHOLD")
+        should_print = local_nonfinite
+        if threshold is not None:
+            min_step = int(os.environ.get("TRIAS_LOSS_DEBUG_MIN_STEP", "0"))
+            should_print = should_print or (
+                self.state.global_step >= min_step
+                and bool(loss_is_finite.item())
+                and loss.detach().float().item() >= float(threshold)
+            )
+
+        if should_print and (self.is_world_process_zero() or local_nonfinite):
+            rank = os.environ.get("RANK", os.environ.get("PMI_RANK", "0"))
+            title = "NON-FINITE LOSS DEBUG" if local_nonfinite else "HIGH LOSS DEBUG"
+            print(f"\n===== {title} rank {rank} =====", flush=True)
+            print("global_step:", self.state.global_step, flush=True)
+            print("loss:", loss.detach().float().item(), flush=True)
+            if debug_indices is not None:
+                print("debug_indices:", debug_indices.detach().cpu().tolist(), flush=True)
+            if attention_mask is not None:
+                print(
+                    "input_lengths:",
+                    attention_mask.detach().sum(dim=1).cpu().tolist(),
+                    flush=True,
+                )
+            if labels is not None:
+                print(
+                    "label_lengths:",
+                    (labels.detach() != -100).sum(dim=1).cpu().tolist(),
+                    flush=True,
+                )
+
+        abort_on_nonfinite = os.environ.get("TRIAS_ABORT_ON_NONFINITE_LOSS", "1") != "0"
+        if global_nonfinite and abort_on_nonfinite:
+            raise FloatingPointError(
+                f"Non-finite loss detected at global_step {self.state.global_step}; "
+                "aborting instead of continuing with corrupted weights."
+            )
+
+        return (loss, outputs) if return_outputs else loss
+
     # added: aviod multi-node checkpointing
     def _is_env_global_zero(self):
         return int(os.environ.get("RANK", os.environ.get("PMI_RANK", "0"))) == 0

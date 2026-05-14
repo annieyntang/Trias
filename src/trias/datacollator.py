@@ -66,10 +66,12 @@ class DataCollatorForBART(DataCollatorForSeq2Seq):
         self._debug_printed = not (is_global_zero() and debug_enabled())
 
     def __call__(self, features):
+        debug_indices = [f.pop("debug_indices", -1) for f in features]
         for f in features:
             f.pop("example_weight", None)
 
         batch = super().__call__(features)
+        batch["debug_indices"] = torch.tensor(debug_indices, dtype=torch.long)
 
         input_ids_before_mask = batch["input_ids"].clone()
 

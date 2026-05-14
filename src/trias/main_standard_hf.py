@@ -1,4 +1,5 @@
 import os
+import time
 
 from transformers import (
     Seq2SeqTrainingArguments,
@@ -6,6 +7,7 @@ from transformers import (
     BartForConditionalGeneration,
     AutoTokenizer,
     AutoConfig, # use my config
+    set_seed,
 )
 import torch
 
@@ -39,11 +41,30 @@ def print_model_stats(model):
     print(f"Model size (params only): {total_bytes / 1024**2:.2f} MB")
 
 
+def print_dataset_stats(dataset):
+    for split, split_dataset in dataset.items():
+        try:
+            split_len = len(split_dataset)
+        except TypeError:
+            split_len = "unknown"
+        print(f"{split} dataset rows: {split_len}")
+        print(f"{split} dataset columns: {split_dataset.column_names}")
+
+
+def has_model_weights(path):
+    if path is None or not os.path.isdir(path):
+        return False
+    weight_files = ("model.safetensors", "pytorch_model.bin", "tf_model.h5", "flax_model.msgpack")
+    return any(os.path.exists(os.path.join(path, name)) for name in weight_files)
+
 
 def main():
     ### Load arguments 
     parser = HfArgumentParser((DatasetArguments, ModelArguments, Seq2SeqTrainingArguments))
     data_args, model_args, training_args = parser.parse_args_into_dataclasses()
+    set_seed(training_args.seed)
+    if is_global_zero():
+        print("seed:", training_args.seed)
 
     ### Load the configuration
     # config = BartConfig()
@@ -59,8 +80,16 @@ def main():
     ## Load the model from a checkpoint if given, otherwise initialize a new model
     if training_args.resume_from_checkpoint:
         model = BartForConditionalGeneration.from_pretrained(training_args.resume_from_checkpoint, config=config)
+        if is_global_zero():
+            print(f"Loaded model from resume checkpoint: {training_args.resume_from_checkpoint}")
+    elif has_model_weights(model_args.model_name_or_path):
+        model = BartForConditionalGeneration.from_pretrained(model_args.model_name_or_path, config=config)
+        if is_global_zero():
+            print(f"Loaded model weights from: {model_args.model_name_or_path}")
     else:
         model = BartForConditionalGeneration(config=config)
+        if is_global_zero():
+            print(f"Initialized model from config: {model_args.model_name_or_path}")
     
     
     if is_global_zero():
@@ -70,7 +99,9 @@ def main():
         print("decoder_start_token_id:", model.config.decoder_start_token_id)
         print("eos_token_id:", model.config.eos_token_id)
     
-    ### Load and tokenize data 
+    ### Load and tokenize data
+    data_processing_start = time.perf_counter()
+
     dataset = custom_load_dataset(
         data_args.dataset_name,
         streaming=False,
@@ -79,9 +110,12 @@ def main():
     # dataset = custom_load_dataset(data_args.dataset_name, streaming=False)
     # shuffled_dataset = dataset.shuffle(seed=training_args.seed)
     
+    if is_global_zero():
+        print_dataset_stats(dataset)
+
     debug_printed = not (is_global_zero() and debug_enabled())
 
-    def tokenize(element):
+    def tokenize(element, indices=None):
         nonlocal debug_printed
 
         # Create protein strings with species tags
@@ -102,6 +136,8 @@ def main():
                                     # padding=True,
                                     max_length=data_args.max_seq_len,
                                     )
+        if indices is not None:
+            tokenized_input["debug_indices"] = list(indices)
         # add reweighting for isoforms
         # alpha = 0
         # tokenized_input["example_weight"] = [
@@ -152,6 +188,7 @@ def main():
     train_dataset = dataset["train"].shuffle(seed=training_args.seed).map(
         tokenize,
         batched=True,
+        with_indices=True,
         remove_columns=dataset["train"].column_names
     )
     
@@ -160,8 +197,13 @@ def main():
         val_dataset = dataset["val"].map(
             tokenize,
             batched=True,
+            with_indices=True,
             remove_columns=dataset["val"].column_names
         )
+
+    if is_global_zero():
+        elapsed = time.perf_counter() - data_processing_start
+        print(f"Data preprocessing time: {elapsed / 60:.2f} min", flush=True)
     
     data_collator = DataCollatorForBART(tokenizer, model, mlm_probability=0.15)
 

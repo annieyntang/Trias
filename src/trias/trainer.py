@@ -1,5 +1,6 @@
 from transformers import Seq2SeqTrainer, Trainer, get_cosine_schedule_with_warmup
 import torch
+import torch.nn as nn
 
 
 class CustomTrainer(Seq2SeqTrainer):
@@ -32,3 +33,56 @@ class CustomTrainer(Seq2SeqTrainer):
                                                             num_warmup_steps = self.warmup_t,
                                                             num_training_steps = self.max_steps)
         
+# from transformers import Seq2SeqTrainer, get_cosine_schedule_with_warmup
+# import torch
+
+
+# class CustomTrainer(Seq2SeqTrainer):
+#     def __init__(self, train_len, *args, **kwargs):
+#         super().__init__(*args, **kwargs)
+#         self.train_len = train_len
+
+#     def create_optimizer_and_scheduler(self, num_training_steps: int):
+#         self.optimizer = torch.optim.AdamW(
+#             self.model.parameters(),
+#             lr=self.args.learning_rate,
+#             weight_decay=self.args.weight_decay,
+#         )
+
+#         num_warmup_steps = self.args.get_warmup_steps(num_training_steps)
+
+#         self.lr_scheduler = get_cosine_schedule_with_warmup(
+#             optimizer=self.optimizer,
+#             num_warmup_steps=num_warmup_steps,
+#             num_training_steps=num_training_steps,
+#         )
+            
+    # override compute_loss for reweighing isoforms
+    # def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+    #     example_weight = inputs.pop("example_weight", None)
+
+    #     outputs = model(**inputs)
+    #     # builtin_loss = outputs.loss
+
+    #     labels = inputs["labels"]
+    #     logits = outputs.logits
+
+    #     loss_fct = torch.nn.CrossEntropyLoss(ignore_index=-100, reduction="none")
+    #     token_loss = loss_fct(
+    #         logits.view(-1, logits.size(-1)),
+    #         labels.view(-1)
+    #     ).view(labels.size())
+
+    #     valid_mask = (labels != -100).float()
+    #     per_example_loss = (token_loss * valid_mask).sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1.0)
+
+    #     if example_weight is None:
+    #         loss = per_example_loss.mean()
+    #     else:
+    #         example_weight = example_weight.to(per_example_loss.device)
+    #         loss = (per_example_loss * example_weight).sum() / example_weight.sum().clamp_min(1e-8)
+
+    #     # print("builtin_loss =", float(builtin_loss.detach().cpu()))
+    #     # print("custom_loss  =", float(custom_loss.detach().cpu()))
+
+    #     return (loss, outputs) if return_outputs else loss
