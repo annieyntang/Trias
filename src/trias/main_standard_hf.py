@@ -51,6 +51,22 @@ def print_dataset_stats(dataset):
         print(f"{split} dataset columns: {split_dataset.column_names}")
 
 
+def prepare_pretokenized_split(split_dataset, split_name):
+    required_columns = {"input_ids", "attention_mask", "labels"}
+    columns = set(split_dataset.column_names)
+    missing_columns = required_columns - columns
+    if missing_columns:
+        raise ValueError(
+            f"Pretokenized {split_name} split is missing columns: {sorted(missing_columns)}"
+        )
+
+    extra_columns = [name for name in split_dataset.column_names if name not in required_columns]
+    if extra_columns:
+        split_dataset = split_dataset.remove_columns(extra_columns)
+
+    return split_dataset
+
+
 def has_model_weights(path):
     if path is None or not os.path.isdir(path):
         return False
@@ -183,23 +199,36 @@ def main():
     # if "val" in shuffled_dataset:
     #     val_dataset = shuffled_dataset["val"].map(tokenize, batched=True, remove_columns=shuffled_dataset["val"].column_names)
 
-    # Avoid global preprocessing barriers here: tokenizing millions of rows on
-    # only rank 0 can exceed NCCL's 30 minute collective watchdog timeout.
-    train_dataset = dataset["train"].shuffle(seed=training_args.seed).map(
-        tokenize,
-        batched=True,
-        with_indices=True,
-        remove_columns=dataset["train"].column_names
-    )
-    
-    val_dataset = None
-    if "val" in dataset:
-        val_dataset = dataset["val"].map(
+    if data_args.pretokenized:
+        if is_global_zero():
+            print("Using pretokenized dataset; skipping tokenizer.map().", flush=True)
+
+        train_dataset = prepare_pretokenized_split(
+            dataset["train"],
+            "train",
+        ).shuffle(seed=training_args.seed)
+
+        val_dataset = None
+        if "val" in dataset:
+            val_dataset = prepare_pretokenized_split(dataset["val"], "val")
+    else:
+        # Avoid global preprocessing barriers here: tokenizing millions of rows on
+        # only rank 0 can exceed NCCL's 30 minute collective watchdog timeout.
+        train_dataset = dataset["train"].shuffle(seed=training_args.seed).map(
             tokenize,
             batched=True,
             with_indices=True,
-            remove_columns=dataset["val"].column_names
+            remove_columns=dataset["train"].column_names
         )
+
+        val_dataset = None
+        if "val" in dataset:
+            val_dataset = dataset["val"].map(
+                tokenize,
+                batched=True,
+                with_indices=True,
+                remove_columns=dataset["val"].column_names
+            )
 
     if is_global_zero():
         elapsed = time.perf_counter() - data_processing_start

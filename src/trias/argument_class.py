@@ -15,6 +15,12 @@ class DatasetArguments:
             "help": "Optional comma-separated train files. If set, overrides dataset_name"
         }
     )
+    pretokenized: bool = field(
+        default=False,
+        metadata={
+            "help": "Set True when the dataset already contains input_ids, attention_mask, and labels."
+        },
+    )
     max_seq_len: Optional[int] = field(
         default=None,
         metadata={"help": "Maximal length of the input sequences."}
